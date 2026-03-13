@@ -264,8 +264,268 @@ mod platform {
     }
 }
 
-// ============ Non-Windows stubs ============
-#[cfg(not(windows))]
+// ============ macOS implementation ============
+#[cfg(target_os = "macos")]
+mod macos_platform {
+    use super::*;
+    use core_foundation::base::TCFType;
+    use core_foundation::dictionary::CFDictionaryRef;
+    use core_foundation::number::CFNumber;
+    use core_foundation::string::CFString;
+    use core_graphics::display::{
+        kCGNullWindowID, kCGWindowListExcludeDesktopElements, kCGWindowListOptionOnScreenOnly,
+        CGWindowListCopyWindowInfo,
+    };
+    use std::process::Command;
+
+    fn cf_dict_get_string(dict: CFDictionaryRef, key: &str) -> Option<String> {
+        unsafe {
+            let cf_key = CFString::new(key);
+            let mut value: *const std::ffi::c_void = std::ptr::null();
+            if core_foundation::dictionary::CFDictionaryGetValueIfPresent(
+                dict,
+                cf_key.as_concrete_TypeRef() as *const _,
+                &mut value,
+            ) != 0
+            {
+                if !value.is_null() {
+                    let cf_ref: CFString =
+                        TCFType::wrap_under_get_rule(value as core_foundation::string::CFStringRef);
+                    return Some(cf_ref.to_string());
+                }
+            }
+        }
+        None
+    }
+
+    fn cf_dict_get_i64(dict: CFDictionaryRef, key: &str) -> Option<i64> {
+        unsafe {
+            let cf_key = CFString::new(key);
+            let mut value: *const std::ffi::c_void = std::ptr::null();
+            if core_foundation::dictionary::CFDictionaryGetValueIfPresent(
+                dict,
+                cf_key.as_concrete_TypeRef() as *const _,
+                &mut value,
+            ) != 0
+            {
+                if !value.is_null() {
+                    let cf_num: CFNumber =
+                        TCFType::wrap_under_get_rule(value as core_foundation::number::CFNumberRef);
+                    return cf_num.to_i64();
+                }
+            }
+        }
+        None
+    }
+
+    impl WindowManager {
+        pub(super) fn list_windows_platform() -> Vec<WindowInfo> {
+            let mut result = Vec::new();
+
+            unsafe {
+                let window_list = CGWindowListCopyWindowInfo(
+                    kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+                    kCGNullWindowID,
+                );
+
+                if window_list.is_null() {
+                    return result;
+                }
+
+                let count =
+                    core_foundation::array::CFArrayGetCount(window_list as core_foundation::array::CFArrayRef);
+
+                for i in 0..count {
+                    let dict = core_foundation::array::CFArrayGetValueAtIndex(
+                        window_list as core_foundation::array::CFArrayRef,
+                        i,
+                    ) as CFDictionaryRef;
+
+                    // 跳过不在屏幕上的窗口
+                    let layer = cf_dict_get_i64(dict, "kCGWindowLayer").unwrap_or(-1);
+                    if layer != 0 {
+                        continue; // 只要普通窗口层级
+                    }
+
+                    let title = cf_dict_get_string(dict, "kCGWindowName").unwrap_or_default();
+                    if title.is_empty() {
+                        continue;
+                    }
+
+                    let owner = cf_dict_get_string(dict, "kCGWindowOwnerName").unwrap_or_default();
+                    let wid = cf_dict_get_i64(dict, "kCGWindowNumber").unwrap_or(0);
+                    let pid = cf_dict_get_i64(dict, "kCGWindowOwnerPID").unwrap_or(0);
+
+                    // 跳过 ZoneDesk 自身窗口
+                    if owner == "ZoneDesk" {
+                        continue;
+                    }
+
+                    result.push(WindowInfo {
+                        hwnd: wid as isize, // 在 macOS 上 hwnd 存的是 CGWindowID
+                        title,
+                        exe_name: owner,
+                        class_name: format!("pid:{}", pid),
+                    });
+                }
+
+                core_foundation::base::CFRelease(window_list as *const _);
+            }
+
+            result
+        }
+
+        pub(super) fn get_window_names(hwnd_val: isize) -> (String, String) {
+            // 从窗口列表中查找
+            let windows = Self::list_windows_platform();
+            windows
+                .into_iter()
+                .find(|w| w.hwnd == hwnd_val)
+                .map(|w| (w.exe_name, w.title))
+                .unwrap_or_default()
+        }
+
+        pub(super) fn save_and_move(
+            &mut self,
+            hwnd_val: isize,
+            zone_rect: (i32, i32, i32, i32),
+        ) -> Result<(), String> {
+            // 先获取 PID
+            let pid = self.get_pid_for_window(hwnd_val);
+
+            // 用 AppleScript 获取当前位置并保存
+            if let Some(pid) = pid {
+                if let Some(pos) = get_window_position_applescript(pid) {
+                    self.original_positions.insert(hwnd_val, pos);
+                }
+
+                // 移动窗口到 zone 范围
+                let (left, top, right, bottom) = zone_rect;
+                let width = right - left;
+                let height = bottom - top;
+                set_window_position_applescript(pid, left, top, width, height)?;
+            }
+
+            Ok(())
+        }
+
+        pub(super) fn restore_position(&mut self, hwnd_val: isize) -> Result<(), String> {
+            if let Some((left, top, right, bottom)) = self.original_positions.remove(&hwnd_val) {
+                let pid = self.get_pid_for_window(hwnd_val);
+                if let Some(pid) = pid {
+                    let width = right - left;
+                    let height = bottom - top;
+                    let _ = set_window_position_applescript(pid, left, top, width, height);
+                }
+            }
+            Ok(())
+        }
+
+        fn get_pid_for_window(&self, hwnd_val: isize) -> Option<i64> {
+            // 从 CGWindowList 获取 PID
+            unsafe {
+                let window_list = CGWindowListCopyWindowInfo(
+                    kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+                    kCGNullWindowID,
+                );
+                if window_list.is_null() {
+                    return None;
+                }
+
+                let count = core_foundation::array::CFArrayGetCount(
+                    window_list as core_foundation::array::CFArrayRef,
+                );
+
+                for i in 0..count {
+                    let dict = core_foundation::array::CFArrayGetValueAtIndex(
+                        window_list as core_foundation::array::CFArrayRef,
+                        i,
+                    ) as CFDictionaryRef;
+
+                    let wid = cf_dict_get_i64(dict, "kCGWindowNumber").unwrap_or(0);
+                    if wid as isize == hwnd_val {
+                        let pid = cf_dict_get_i64(dict, "kCGWindowOwnerPID");
+                        core_foundation::base::CFRelease(window_list as *const _);
+                        return pid;
+                    }
+                }
+
+                core_foundation::base::CFRelease(window_list as *const _);
+            }
+            None
+        }
+    }
+
+    /// 用 AppleScript 获取窗口位置（通过 PID）
+    fn get_window_position_applescript(pid: i64) -> Option<(i32, i32, i32, i32)> {
+        let script = format!(
+            r#"tell application "System Events"
+                set p to first process whose unix id is {}
+                tell p
+                    set w to front window
+                    set pos to position of w
+                    set sz to size of w
+                    return (item 1 of pos) & "," & (item 2 of pos) & "," & ((item 1 of pos) + (item 1 of sz)) & "," & ((item 2 of pos) + (item 2 of sz))
+                end tell
+            end tell"#,
+            pid
+        );
+
+        let output = Command::new("osascript")
+            .arg("-e")
+            .arg(&script)
+            .output()
+            .ok()?;
+
+        if !output.status.success() {
+            return None;
+        }
+
+        let s = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let parts: Vec<i32> = s.split(',').filter_map(|p| p.trim().parse().ok()).collect();
+        if parts.len() == 4 {
+            Some((parts[0], parts[1], parts[2], parts[3]))
+        } else {
+            None
+        }
+    }
+
+    /// 用 AppleScript 设置窗口位置和大小
+    fn set_window_position_applescript(
+        pid: i64,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+    ) -> Result<(), String> {
+        let script = format!(
+            r#"tell application "System Events"
+                set p to first process whose unix id is {}
+                tell p
+                    set w to front window
+                    set position of w to {{{}, {}}}
+                    set size of w to {{{}, {}}}
+                end tell
+            end tell"#,
+            pid, x, y, w, h
+        );
+
+        let output = Command::new("osascript")
+            .arg("-e")
+            .arg(&script)
+            .output()
+            .map_err(|e| e.to_string())?;
+
+        if !output.status.success() {
+            let err = String::from_utf8_lossy(&output.stderr);
+            return Err(format!("AppleScript 失败: {}", err));
+        }
+        Ok(())
+    }
+}
+
+// ============ 其他平台 stubs（Linux 等）============
+#[cfg(not(any(windows, target_os = "macos")))]
 impl WindowManager {
     pub(super) fn list_windows_platform() -> Vec<WindowInfo> {
         Vec::new()

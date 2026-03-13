@@ -225,11 +225,126 @@ mod platform {
     }
 }
 
-// ============ Non-Windows stubs ============
-#[cfg(not(windows))]
+// ============ macOS implementation ============
+#[cfg(target_os = "macos")]
+mod macos_platform {
+    use super::*;
+    use cocoa::appkit::{
+        NSMainMenuWindowLevel, NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask,
+    };
+    use cocoa::base::{id, nil};
+    use cocoa::foundation::{NSPoint, NSRect, NSSize};
+    use core_graphics::display::CGDisplay;
+    use objc::runtime::YES;
+    #[allow(unused_imports)]
+    use objc::{class, msg_send, sel, sel_impl};
+
+    fn get_main_screen_frame() -> (f64, f64, f64, f64) {
+        let display = CGDisplay::main();
+        let bounds = display.bounds();
+        (
+            bounds.origin.x,
+            bounds.origin.y,
+            bounds.size.width,
+            bounds.size.height,
+        )
+    }
+
+    fn zone_to_ns_rect(zone: &Zone) -> NSRect {
+        let (sx, sy, sw, sh) = get_main_screen_frame();
+        let size = zone.size as f64;
+        // macOS origin is bottom-left
+        match zone.edge {
+            Edge::Left => NSRect::new(NSPoint::new(sx, sy), NSSize::new(size, sh)),
+            Edge::Right => NSRect::new(NSPoint::new(sx + sw - size, sy), NSSize::new(size, sh)),
+            Edge::Top => NSRect::new(NSPoint::new(sx, sy + sh - size), NSSize::new(sw, size)),
+            Edge::Bottom => NSRect::new(NSPoint::new(sx, sy), NSSize::new(sw, size)),
+        }
+    }
+
+    impl ZoneEngine {
+        pub(super) fn register_zone_platform(&mut self, zone: &Zone) -> Result<(), String> {
+            unsafe {
+                let rect = zone_to_ns_rect(zone);
+
+                let window: id = NSWindow::alloc(nil).initWithContentRect_styleMask_backing_defer_(
+                    rect,
+                    NSWindowStyleMask::NSBorderlessWindowMask,
+                    cocoa::appkit::NSBackingStoreType::NSBackingStoreBuffered,
+                    cocoa::base::NO,
+                );
+
+                if window == nil {
+                    return Err("Failed to create NSWindow for zone".to_string());
+                }
+
+                // Configure: always on top, no shadow, transparent, ignores mouse
+                window.setLevel_((NSMainMenuWindowLevel + 1) as i64);
+                window.setOpaque_(cocoa::base::NO);
+                window.setHasShadow_(cocoa::base::NO);
+                window.setIgnoresMouseEvents_(YES);
+                window.setCollectionBehavior_(
+                    NSWindowCollectionBehavior::NSWindowCollectionBehaviorCanJoinAllSpaces
+                        | NSWindowCollectionBehavior::NSWindowCollectionBehaviorStationary,
+                );
+
+                // Set background to semi-transparent zone color
+                let bg_color: id = msg_send![class!(NSColor), colorWithRed:0.3_f64
+                    green:0.5_f64
+                    blue:0.8_f64
+                    alpha:0.08_f64];
+                window.setBackgroundColor_(bg_color);
+
+                window.orderFrontRegardless();
+
+                self.appbars.insert(zone.id.clone(), window as isize);
+            }
+            Ok(())
+        }
+
+        pub(super) fn unregister_zone_platform(&mut self, zone_id: &str) -> Result<(), String> {
+            if let Some(window_ptr) = self.appbars.remove(zone_id) {
+                unsafe {
+                    let window = window_ptr as id;
+                    window.close();
+                }
+            }
+            Ok(())
+        }
+
+        pub(super) fn update_zone_size_platform(&mut self, zone: &Zone) -> Result<(), String> {
+            if let Some(&window_ptr) = self.appbars.get(&zone.id) {
+                unsafe {
+                    let window = window_ptr as id;
+                    let rect = zone_to_ns_rect(zone);
+                    window.setFrame_display_(rect, YES);
+                }
+            }
+            Ok(())
+        }
+
+        pub(super) fn get_zone_rect_platform(&self, zone: &Zone) -> Option<(i32, i32, i32, i32)> {
+            let (sx, _sy, sw, sh) = get_main_screen_frame();
+            let size = zone.size as i32;
+            let sw = sw as i32;
+            let sh = sh as i32;
+            let sx = sx as i32;
+            // Return in top-left origin coordinates (consistent with Windows)
+            Some(match zone.edge {
+                Edge::Left => (sx, 0, sx + size, sh),
+                Edge::Right => (sx + sw - size, 0, sx + sw, sh),
+                Edge::Top => (sx, 0, sx + sw, size),
+                Edge::Bottom => (sx, sh - size, sx + sw, sh),
+            })
+        }
+    }
+}
+
+// ============ Fallback stubs (Linux etc.) ============
+#[cfg(not(any(windows, target_os = "macos")))]
 impl ZoneEngine {
     pub(super) fn register_zone_platform(&mut self, zone: &Zone) -> Result<(), String> {
-        log::warn!("AppBar not supported on this platform");
+        log::warn!("Zone reservation not supported on this platform");
         self.appbars.insert(zone.id.clone(), 0);
         Ok(())
     }
@@ -244,7 +359,6 @@ impl ZoneEngine {
     }
 
     pub(super) fn get_zone_rect_platform(&self, zone: &Zone) -> Option<(i32, i32, i32, i32)> {
-        // Return a simulated rect for testing
         match zone.edge {
             Edge::Left => Some((0, 0, zone.size as i32, 1080)),
             Edge::Right => Some((1920 - zone.size as i32, 0, 1920, 1080)),

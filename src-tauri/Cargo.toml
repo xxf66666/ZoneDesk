@@ -31,6 +31,12 @@ windows = { version = "0.58", features = [
   "Win32_Graphics_Gdi",
 ] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+cocoa = "0.26"
+objc = "0.2"
+core-graphics = "0.24"
+core-foundation = "0.10"
+
 [profile.release]
 panic = "abort"
 codegen-units = 1
